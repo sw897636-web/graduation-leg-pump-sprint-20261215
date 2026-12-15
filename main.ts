@@ -9,7 +9,7 @@
 // never re-enter, and leave on a fixed bracket: +18% take profit,
 // -10% stop loss, or 450 slots of patience, whichever comes first.
 //
-// A small filler sleeve (0.011 SOL clips on a wider 25-60 SOL band)
+// A small filler sleeve (0.013 SOL clips on a wider 25-60 SOL band)
 // keeps the distinct-coin count safely above the 20-coin guardrail
 // even on a quiet window. Strong clips are 0.15 SOL, at most four
 // strong positions at once, and two portfolio brakes stop new buys:
@@ -24,7 +24,7 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const SOL = 1_000_000_000;
 
 const STRONG_CLIP = 150_000_000; // 0.15 SOL
-const FILLER_CLIP = 11_000_000; // 0.011 SOL, just over the 0.01 round-trip bar
+const FILLER_CLIP = 13_000_000; // 0.013 SOL, clear of the 0.01 round-trip bar
 const MAX_STRONG_OPEN = 4;
 const MAX_OPEN = 5; // harness cap
 const TAKE_PROFIT = 1.18;
@@ -58,6 +58,9 @@ interface Held {
 const coins = new Map<string, Coin>();
 const held = new Map<string, Held>();
 const attempted = new Set<string>(); // once per coin, ever
+const filledBuys = new Set<string>(); // coins with a filled buy, for the guardrail pace
+const waiting = new Set<string>(); // qualified earlier, blocked by capacity or confirmation
+let touched = new Set<string>(); // mints with events in the current batch
 let realizedSol = 0;
 let startSlot = -1;
 let lastSlot = -1;
@@ -129,7 +132,9 @@ function markedEquity(state: BotState): number {
 function ingest(batch: Batch): void {
   lastSlot = batch.slot;
   if (startSlot < 0) startSlot = batch.slot;
+  touched = new Set();
   for (const ev of batch.events) {
+    touched.add(ev.mint);
     const c = coinFor(ev.mint);
     if (ev.event === 'CreateEvent') {
       c.creator = ev.creator;
@@ -170,6 +175,7 @@ function ingest(batch: Batch): void {
       continue;
     }
     if (fill.side === 'buy') {
+      filledBuys.add(fill.mint);
       const was = held.get(fill.mint);
       held.set(fill.mint, {
         entrySlot: fill.slot,
@@ -209,25 +215,45 @@ function exits(state: BotState, batch: Batch): OrderInput[] {
   return orders;
 }
 
-function entries(state: BotState, batch: Batch): OrderInput[] {
+function entries(state: BotState, batch: Batch, budget: number): OrderInput[] {
   const orders: OrderInput[] = [];
+  if (budget <= 0) return orders;
   if (realizedSol <= REALIZED_HALT) return orders;
   if (markedEquity(state) < EQUITY_HALT) return orders;
 
   let strongOpen = 0;
   for (const h of held.values()) if (h.strong) strongOpen += 1;
   let open = state.positions.size;
+  let pendingBuys = 0;
   for (const p of state.pending.values()) {
-    if (p.order.side === 'buy') open += 1;
+    if (p.order.side === 'buy') {
+      open += 1;
+      pendingBuys += 1;
+    }
   }
+
+  // A coin can only newly qualify on its own trades, so evaluate this
+  // batch's mints plus any that qualified earlier and are still
+  // waiting on capacity or confirmation. Same decisions, far less work
+  // than rescanning every mint ever seen on every batch.
+  const candidates = new Set<string>([...waiting, ...touched]);
 
   // Strong sleeve first: a signal must survive one more batch with the
   // price still within 3% before we pay for it.
-  for (const [mint, c] of coins) {
-    if (open >= MAX_OPEN || strongOpen >= MAX_STRONG_OPEN) break;
-    if (attempted.has(mint) || held.has(mint)) continue;
+  for (const mint of candidates) {
+    const c = coins.get(mint);
+    if (!c) continue;
+    if (attempted.has(mint) || held.has(mint)) {
+      waiting.delete(mint);
+      continue;
+    }
     if (!strongSignal(c, batch.slot)) {
       c.pendingSince = -1;
+      if (!fillerSignal(c, batch.slot)) waiting.delete(mint);
+      continue;
+    }
+    waiting.add(mint);
+    if (open >= MAX_OPEN || strongOpen >= MAX_STRONG_OPEN || orders.length >= budget) {
       continue;
     }
     if (c.pendingSince < 0) {
@@ -243,6 +269,7 @@ function entries(state: BotState, batch: Batch): OrderInput[] {
       continue;
     }
     attempted.add(mint);
+    waiting.delete(mint);
     held.set(mint, { entrySlot: batch.slot, strong: true, selling: false, costSol: 0 });
     orders.push({
       side: 'buy',
@@ -255,16 +282,19 @@ function entries(state: BotState, batch: Batch): OrderInput[] {
   }
 
   // Filler sleeve: one small clip at a time in the spare slot, only
-  // while the distinct-coin pace needs it.
-  const distinct = attempted.size;
-  const elapsed = Math.max(1, batch.slot - startSlot);
-  const paceNeeded = distinct < 23 && elapsed > 0;
-  if (paceNeeded && open < MAX_OPEN) {
-    for (const [mint, c] of coins) {
+  // while filled distinct coins (plus buys in flight) are under the
+  // pace target. Counting fills, not attempts, keeps the sleeve
+  // working after rejected or failed orders.
+  const paceNeeded = filledBuys.size + pendingBuys < 23;
+  if (paceNeeded && open < MAX_OPEN && orders.length < budget) {
+    for (const mint of candidates) {
+      const c = coins.get(mint);
+      if (!c) continue;
       if (attempted.has(mint) || held.has(mint)) continue;
       if (!fillerSignal(c, batch.slot)) continue;
       if (strongSignal(c, batch.slot)) continue; // save it for a strong clip
       attempted.add(mint);
+      waiting.delete(mint);
       held.set(mint, { entrySlot: batch.slot, strong: false, selling: false, costSol: 0 });
       orders.push({
         side: 'buy',
@@ -282,7 +312,10 @@ await runBot({
   onBatch(state: BotState, batch: Batch): OrderInput[] {
     ingest(batch);
     const sellOrders = exits(state, batch);
-    const buyOrders = entries(state, batch);
-    return [...sellOrders, ...buyOrders].slice(0, state.hello.caps.max_orders_per_batch);
+    // The per-batch order cap is a budget decided before any state
+    // changes, never a slice applied after orders mutated the book.
+    const budget = state.hello.caps.max_orders_per_batch - sellOrders.length;
+    const buyOrders = entries(state, batch, budget);
+    return [...sellOrders, ...buyOrders];
   },
 });

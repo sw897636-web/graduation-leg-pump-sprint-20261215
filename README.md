@@ -21,7 +21,7 @@ Trading Sprint. It runs on the house `pumpfun-replay/v2` harness with
 - **Fixed bracket exits.** Strong clips are 0.15 SOL (at most four open
   at once) and exit at +18% take profit, -10% stop loss, or after 450
   slots, whichever comes first.
-- **Filler sleeve.** Small 0.011 SOL clips on a wider 25-60 SOL band
+- **Filler sleeve.** Small 0.013 SOL clips on a wider 25-60 SOL band
   (average buy at least 0.65 SOL) keep the distinct-coin count safely
   above the 20-coin round-trip guardrail on a quiet window.
 - **Portfolio brakes.** New buys stop after 0.12 SOL of realized losses
